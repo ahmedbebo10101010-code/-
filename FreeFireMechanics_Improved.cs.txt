@@ -1,0 +1,237 @@
+using UnityEngine;
+using System.Collections;
+using System.Collections.Generic;
+using UnityEngine.UI;
+
+public class FreeFireMechanics_Improved : MonoBehaviour
+{
+    [Header("--- Wall (Gloo) Settings / إعدادات الجدار ---")]
+    public GameObject glooWallPrefab;
+    public float wallDistance = 2f;
+    public LayerMask groundLayer;            // للتحقق من الأرض
+    public LayerMask placementObstruction;   // لالتقاط العقبات التي تمنع وضع الجدار
+    public float placementHeightOffset = 0.1f;
+    public int maxActiveWalls = 2;           // حد عدد الجدران النشطة
+    public float placementCheckRadius = 0.5f;
+
+    [Header("--- Auto-Aim / التصويب التلقائي ---")]
+    public float aimRadius = 15f;
+    public float maxAimAngle = 40f;          // زاوية المجال الأمامي (درجة)
+    public LayerMask enemyLayer;
+    public Transform cameraTransform;
+    public float aimSlerpSpeed = 8f;
+    public bool aimHoldRequired = true;      // إذا أردت أن يعمل فقط أثناء الضغط المطوّل
+
+    [Header("--- Ability / القدرة الخاصة ---")]
+    public float abilityCooldown = 30f;
+    public Image abilityCooldownImage;       // رابط لصورة الواجهة (UI Image) لعرض الـ cooldown (fillAmount)
+    public float abilityDuration = 5f;       // مدة التأثير (مثلاً زيادة سرعة)
+    public float abilitySpeedMultiplier = 1.5f;
+    public MonoBehaviour movementScriptToBoost; // مرجع إلى سكربت الحركة لتغيير سرعته (مثلاً سكربت يتحكم بسرعة)
+    
+    // داخلي
+    private bool isAbilityReady = true;
+    private List<GameObject> activeWalls = new List<GameObject>();
+    private Coroutine abilityCooldownRoutine = null;
+    private bool isAiming = false;
+    private Transform currentTarget = null;
+
+    void Update()
+    {
+        // Desktop input (يمكن ربط أزرار الموبايل إلى الدوال العامة أسفل)
+        if (Input.GetKeyDown(KeyCode.G)) DeployGlooWall();
+        if (Input.GetMouseButtonDown(1) && !aimHoldRequired) StartAutoAim(); // شوف التفضيل
+        if (Input.GetMouseButton(1) && aimHoldRequired) StartAutoAim();
+        if (Input.GetMouseButtonUp(1) && aimHoldRequired) StopAutoAim();
+
+        if (Input.GetKeyDown(KeyCode.E) && isAbilityReady) ActivateCharacterAbility();
+
+        // عند وجود هدف/تصويب، قم بتدوير الكاميرا تدريجياً تجاهه
+        if (isAiming)
+        {
+            AcquireBestTarget();
+            if (currentTarget != null)
+            {
+                Vector3 toTarget = currentTarget.position - cameraTransform.position;
+                Quaternion targetRot = Quaternion.LookRotation(toTarget);
+                cameraTransform.rotation = Quaternion.Slerp(cameraTransform.rotation, targetRot, Time.deltaTime * aimSlerpSpeed);
+            }
+        }
+    }
+
+    #region Gloo Wall / جدار
+    public void DeployGlooWall()
+    {
+        // احسب نقطة أمام اللاعب ثم اسقط Raycast إلى الأرض لكي يوضع الجدار على الأرض الصحيحة
+        Vector3 forwardPoint = transform.position + transform.forward * wallDistance + Vector3.up * 1.5f;
+        RaycastHit hit;
+        Vector3 spawnPos;
+
+        if (Physics.Raycast(forwardPoint, Vector3.down, out hit, 3f, groundLayer))
+        {
+            spawnPos = hit.point + Vector3.up * placementHeightOffset;
+        }
+        else
+        {
+            // إن لم نجد أرضاً، ضع الجدار على ارتفاع اللاعب مباشرة (كمحاولة احتياطية)
+            spawnPos = transform.position + transform.forward * wallDistance + Vector3.up * placementHeightOffset;
+        }
+
+        // تحقق من وجود عقبة تمنع وضع الجدار
+        if (Physics.CheckSphere(spawnPos, placementCheckRadius, placementObstruction))
+        {
+            Debug.Log("Cannot place Gloo Wall: obstruction detected / لا يمكن وضع الجدار: يوجد عائق");
+            return;
+        }
+
+        // حد عدد الجدران النشطة: احذف الأقدم إذا لزم
+        if (activeWalls.Count >= maxActiveWalls)
+        {
+            GameObject oldest = activeWalls[0];
+            activeWalls.RemoveAt(0);
+            if (oldest != null) Destroy(oldest);
+        }
+
+        GameObject wall = Instantiate(glooWallPrefab, spawnPos, Quaternion.LookRotation(transform.forward));
+        activeWalls.Add(wall);
+        Debug.Log("Gloo Wall deployed / تم وضع الجدار الثلجي!");
+    }
+    #endregion
+
+    #region Auto Aim / التصويب التلقائي
+    public void StartAutoAim()
+    {
+        isAiming = true;
+        AcquireBestTarget();
+    }
+
+    public void StopAutoAim()
+    {
+        isAiming = false;
+        currentTarget = null;
+    }
+
+    void AcquireBestTarget()
+    {
+        Collider[] hits = Physics.OverlapSphere(transform.position, aimRadius, enemyLayer);
+        Transform best = null;
+        float bestScore = Mathf.Infinity;
+
+        Vector3 camForward = cameraTransform.forward;
+
+        for (int i = 0; i < hits.Length; i++)
+        {
+            Transform t = hits[i].transform;
+            Vector3 dir = (t.position - cameraTransform.position);
+            float dist = dir.magnitude;
+            float angle = Vector3.Angle(camForward, dir.normalized);
+
+            // فلترة بالزاوية لكي لا تستهدف خلف اللاعب
+            if (angle > maxAimAngle) continue;
+
+            // اختبار رؤية (line of sight) بسيط
+            RaycastHit hit;
+            if (Physics.Raycast(cameraTransform.position, dir.normalized, out hit, dist))
+            {
+                if (((1 << hit.collider.gameObject.layer) & enemyLayer) == 0)
+                {
+                    // اصطدمت بعائق قبل العدو -> تجاهل
+                    continue;
+                }
+            }
+
+            // معيار الاختيار: المسافة (أقرب)
+            float score = dist;
+            if (score < bestScore)
+            {
+                bestScore = score;
+                best = t;
+            }
+        }
+
+        currentTarget = best;
+    }
+    #endregion
+
+    #region Ability / القدرة الخاصة
+    public void ActivateCharacterAbility()
+    {
+        if (!isAbilityReady) return;
+        Debug.Log("Ability activated / تم تفعيل القدرة الخاصة!");
+
+        // مثال: زيادة سرعة عبر تغيير متغير في سكربت الحركة (يتطلب سكربت حقيقي يدعم هذا)
+        if (movementScriptToBoost != null)
+        {
+            // نبحث عن حقل شائع مثل "moveSpeed" أو "speed" عبر الانعكاس (reflection) — مثال بسيط
+            var type = movementScriptToBoost.GetType();
+            var field = type.GetField("moveSpeed");
+            if (field != null)
+            {
+                float original = (float)field.GetValue(movementScriptToBoost);
+                field.SetValue(movementScriptToBoost, original * abilitySpeedMultiplier);
+                StartCoroutine(RestoreSpeedAfterDuration(field, original));
+            }
+            else
+            {
+                // يمكن إضافة هنا واجهة مخصصة أو طريقة عامة في سكربت الحركة لتفعيل الـboost
+            }
+        }
+
+        if (abilityCooldownRoutine != null) StopCoroutine(abilityCooldownRoutine);
+        abilityCooldownRoutine = StartCoroutine(AbilityCooldownRoutine());
+    }
+
+    IEnumerator RestoreSpeedAfterDuration(System.Reflection.FieldInfo field, float original)
+    {
+        yield return new WaitForSeconds(abilityDuration);
+        if (movementScriptToBoost != null && field != null)
+        {
+            field.SetValue(movementScriptToBoost, original);
+        }
+    }
+
+    IEnumerator AbilityCooldownRoutine()
+    {
+        isAbilityReady = false;
+        float elapsed = 0f;
+
+        // تحديث واجهة الـ cooldown (إن وجدت)
+        if (abilityCooldownImage != null)
+        {
+            abilityCooldownImage.fillAmount = 1f;
+        }
+
+        while (elapsed < abilityCooldown)
+        {
+            elapsed += Time.deltaTime;
+            if (abilityCooldownImage != null)
+            {
+                abilityCooldownImage.fillAmount = 1f - Mathf.Clamp01(elapsed / abilityCooldown);
+            }
+            yield return null;
+        }
+
+        isAbilityReady = true;
+        if (abilityCooldownImage != null) abilityCooldownImage.fillAmount = 0f;
+        Debug.Log("Ability ready again / القدرة جاهزة مرة أخرى!");
+    }
+    #endregion
+
+    #region Mobile UI friendly methods / دوال جاهزة لأزرار الموبايل
+    // ربط هذه الدوال بزرات الواجهة (OnClick / OnPointerDown / OnPointerUp)
+    public void OnGlooButtonPressed() => DeployGlooWall();
+    public void OnAbilityButtonPressed() => ActivateCharacterAbility();
+    public void OnAimButtonDown() => StartAutoAim();
+    public void OnAimButtonUp() => StopAutoAim();
+    #endregion
+
+    // لرؤية نقاط فحص أثناء التطوير
+    void OnDrawGizmosSelected()
+    {
+        Gizmos.color = Color.cyan;
+        Gizmos.DrawWireSphere(transform.position, aimRadius);
+        Gizmos.color = Color.yellow;
+        Vector3 forwardPoint = transform.position + transform.forward * wallDistance + Vector3.up * 1.5f;
+        Gizmos.DrawWireSphere(forwardPoint, 0.2f);
+    }
+}
