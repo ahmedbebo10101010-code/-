@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="ar">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Free Fire BR - Plane & Scope (محسّن)</title>
+  <style>
+    html,body { height:100%; margin:0; background:#111; overflow:hidden; font-family: Arial, sans-serif; touch-action: none; }
+    #hud { position:fixed; bottom:20px; left:20px; color:#fff; z-index:12; pointer-events:none; }
+    .bar { width:150px; height:10px; background:#333; border-radius:6px; overflow:hidden; margin-top:5px; }
+    #hp-fill { width:100%; height:100%; background:linear-gradient(90deg,#00ff66,#00cc00); transition: width 0.25s ease; }
+    .btn { position:fixed; border-radius:50%; color:#fff; text-align:center; font-weight:bold; z-index:30; user-select:none; background:rgba(0,0,0,0.45); border:2px solid #fff; pointer-events:auto; -webkit-tap-highlight-color:transparent; }
+    #fireBtn { bottom:40px; right:40px; width:86px; height:86px; line-height:86px; font-size:30px; background: rgba(255,0,0,0.28); }
+    #scopeBtn { bottom:140px; right:50px; width:66px; height:66px; line-height:66px; font-size:15px; }
+    #joystick { position:fixed; bottom:40px; left:40px; width:100px; height:100px; z-index:30; touch-action:none; }
+    #crosshair { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); width:20px; height:20px; border:1px solid #0f0; border-radius:50%; z-index:20; pointer-events:none; }
+    #status { position:fixed; top:18px; width:100%; text-align:center; color:yellow; font-size:22px; z-index:40; font-weight:bold; text-shadow:0 0 6px rgba(0,0,0,0.6); }
+    #gameOver { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; z-index:60; pointer-events:none; }
+    #gameOver .panel { background:rgba(0,0,0,0.8); color:#fff; padding:24px; border-radius:12px; text-align:center; pointer-events:auto; }
+    #gameOver button { margin-top:12px; padding:8px 16px; border-radius:8px; cursor:pointer; border:none; background:#28a745; color:#fff; font-size:16px; }
+    /* تحسين للرؤية على الشاشة عند التكبير */
+    .scoped #crosshair { width:30px; height:30px; border-color:#ff0; }
+  </style>
+</head>
+<body>
+  <div id="status">جاري الهبوط من الطائرة... ✈️</div>
+  <div id="crosshair"></div>
+
+  <div id="hud">
+    HP:
+    <div class="bar"><div id="hp-fill"></div></div>
+    Weapon: <span id="weaponName">M416</span> | Kills: <span id="kills">0</span>
+  </div>
+
+  <div id="joystick"></div>
+  <div id="fireBtn" class="btn" aria-label="Fire">💥</div>
+  <div id="scopeBtn" class="btn" aria-label="Scope">🔭</div>
+
+  <div id="gameOver" style="display:none;">
+    <div class="panel">
+      <h2>انتهت اللعبة</h2>
+      <p id="finalStats"></p>
+      <button id="restartBtn">إعادة اللعب</button>
+    </div>
+  </div>
+
+  <!-- مكتبات -->
+  <script src="https://cdn.jsdelivr.net/npm/three@0.153.0/build/three.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/nipplejs/0.9.0/nipplejs.min.js"></script>
+
+  <script>
+  // إعداد المشهد والكاميرا والمُصيّر
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x87CEEB);
+  const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 2000);
+  const renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  document.body.appendChild(renderer.domElement);
+
+  // أضواء
+  scene.add(new THREE.AmbientLight(0xffffff, 0.85));
+  const sun = new THREE.DirectionalLight(0xffffff, 1.0);
+  sun.position.set(10,50,10);
+  scene.add(sun);
+
+  // أرضية
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(2000,2000), new THREE.MeshStandardMaterial({color:0x4a7a4a}));
+  ground.rotation.x = -Math.PI/2;
+  scene.add(ground);
+
+  // اللاعب
+  const player = new THREE.Group();
+  player.position.set(0, 100, 0);
+  scene.add(player);
+
+  // حالة اللعبة
+  let isLanding = true;
+  let hp = 100;
+  let kills = 0;
+  let isScoped = false;
+  let gameOver = false;
+
+  // أعداء
+  const enemies = [];
+  function spawnEnemy() {
+    const g = new THREE.Group();
+    const body = new THREE.Mesh(new THREE.BoxGeometry(1,2,0.5), new THREE.MeshStandardMaterial({color:0xff3333}));
+    body.position.y = 1; g.add(body);
+    const head = new THREE.Mesh(new THREE.BoxGeometry(0.6,0.6,0.6), new THREE.MeshStandardMaterial({color:0x222222}));
+    head.position.y = 2.2; g.add(head);
+
+    g.position.set((Math.random()-0.5)*300, 0, (Math.random()-0.5)*300);
+    g.userData = { hp:100, lastShot:0 };
+    scene.add(g);
+    enemies.push(g);
+  }
+  for(let i=0;i<15;i++) spawnEnemy();
+
+  // أسلحة على الأرض
+  const weaponsOnGround = [];
+  function spawnWeapon(type, color, x, z) {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.6,0.2,1.6), new THREE.MeshStandardMaterial({color: color}));
+    mesh.position.set(x, 0.6, z);
+    mesh.userData = { type: type };
+    scene.add(mesh);
+    weaponsOnGround.push(mesh);
+  }
+  spawnWeapon("AWM", 0xffff00, 10, 10);
+  spawnWeapon("AK47", 0x0000ff, -10, -10);
+
+  // رصاص
+  const bullets = [];
+  function shoot(pos, dir, owner) {
+    const b = new THREE.Mesh(new THREE.SphereGeometry(0.12,8,8), new THREE.MeshBasicMaterial({color: owner === "player" ? 0xffff00 : 0xff6666}));
+    b.position.copy(pos);
+    const speed = owner === "player" ? 2.2 : 1.4;
+    b.userData = { vel: dir.clone().multiplyScalar(speed), owner: owner, life: 240 };
+    scene.add(b);
+    bullets.push(b);
+  }
+
+  // التحكم بالحركة
+  let moveX = 0, moveZ = 0, rotY = 0;
+  const joystick = nipplejs.create({ zone: document.getElementById("joystick"), mode: "static", position: {left:"80px", bottom:"80px"} });
+  joystick.on("move", (evt, data) => { moveX = data.vector.x; moveZ = data.vector.y; });
+  joystick.on("end", () => { moveX = 0; moveZ = 0; });
+
+  // تحكم باللمس للنصف الأيمن (لتدوير الكاميرا/الهدف)
+  let rotatingTouchId = null;
+  let lastTouchX = 0;
+  let lastTouchY = 0;
+  let pitch = 0; // لمسات عمودية لتدوير الكاميرا شاقوليًا (محدود)
+  window.addEventListener('touchstart', (e) => {
+    // إذا اللمسة على النصف الأيمن، نبدأ تدوير
+    for(const t of Array.from(e.changedTouches)) {
+      if(t.pageX > window.innerWidth/2 && rotatingTouchId === null) {
+        rotatingTouchId = t.identifier;
+        lastTouchX = t.pageX;
+        lastTouchY = t.pageY;
+      }
+    }
+  }, {passive:false});
+  window.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    for(const t of Array.from(e.changedTouches)) {
+      if(t.identifier === rotatingTouchId) {
+        const dx = t.pageX - lastTouchX;
+        const dy = t.pageY - lastTouchY;
+        // تحديث الزاوية الأفقية والركن العمودي
+        rotY -= dx * 0.0025;
+        pitch = Math.max(-0.6, Math.min(0.6, pitch - dy * 0.0025));
+        lastTouchX = t.pageX;
+        lastTouchY = t.pageY;
+      }
+    }
+  }, {passive:false});
+  window.addEventListener('touchend', (e) => {
+    for(const t of Array.from(e.changedTouches)) {
+      if(t.identifier === rotatingTouchId) rotatingTouchId = null;
+    }
+  });
+
+  // أيضا دعم لفأرة لتحريك الكاميرا (للتجربة على سطح المكتب)
+  let mouseDown = false;
+  let lastMouseX = 0, lastMouseY = 0;
+  window.addEventListener('mousedown', (e) => { if(e.clientX > window.innerWidth/2) { mouseDown = true; lastMouseX = e.clientX; lastMouseY = e.clientY; }});
+  window.addEventListener('mousemove', (e) => {
+    if(mouseDown) {
+      const dx = e.clientX - lastMouseX;
+      const dy = e.clientY - lastMouseY;
+      rotY -= dx * 0.002;
+      pitch = Math.max(-0.6, Math.min(0.6, pitch - dy * 0.002));
+      lastMouseX = e.clientX; lastMouseY = e.clientY;
+    }
+  });
+  window.addEventListener('mouseup', () => mouseDown = false);
+
+  // أزرار اللمس
+  document.getElementById("fireBtn").ontouchstart = document.getElementById("fireBtn").onclick = (e) => {
+    e.preventDefault();
+    if(gameOver) return;
+    // أطلق من مستوى عين اللاعب
+    const origin = player.position.clone().add(new THREE.Vector3(0, 1.6, 0));
+    // اتجاه حسب الكاميرا
+    const dir = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion).normalize();
+    shoot(origin, dir, "player");
+  };
+
+  document.getElementById("scopeBtn").ontouchstart = document.getElementById("scopeBtn").onclick = (e) => {
+    e.preventDefault();
+    if(gameOver) return;
+    isScoped = !isScoped;
+    document.body.classList.toggle('scoped', isScoped);
+    camera.fov = isScoped ? 22 : 75;
+    camera.updateProjectionMatrix();
+    document.getElementById("scopeBtn").style.background = isScoped ? "rgba(200,0,0,0.45)" : "rgba(0,0,0,0.45)";
+  };
+
+  // Game Over UI
+  const gameOverEl = document.getElementById("gameOver");
+  const finalStats = document.getElementById("finalStats");
+  document.getElementById("restartBtn").addEventListener('click', restartGame);
+
+  function endGame() {
+    gameOver = true;
+    gameOverEl.style.display = 'flex';
+    finalStats.innerText = `القتل: ${kills} | الصحة: ${Math.max(0, Math.round(hp))}%`;
+  }
+  function restartGame() {
+    // إعادة ضبط الحالات الأساسية
+    // إزالة الأعداء والرصاص والأسلحة
+    bullets.forEach(b => scene.remove(b));
+    bullets.length = 0;
+    enemies.forEach(en => scene.remove(en));
+    enemies.length = 0;
+    weaponsOnGround.forEach(w => scene.remove(w));
+    weaponsOnGround.length = 0;
+
+    // إعادة تهيئة
+    hp = 100; kills = 0; isScoped = false; gameOver = false;
+    document.getElementById("hp-fill").style.width = hp + "%";
+    document.getElementById("kills").innerText = kills;
+    document.getElementById("weaponName").innerText = "M416";
+    player.position.set(0, 100, 0);
+    rotY = 0; pitch = 0; isLanding = true;
+    spawnWeapon("AWM", 0xffff00, 10, 10);
+    spawnWeapon("AK47", 0x0000ff, -10, -10);
+    for(let i=0;i<15;i++) spawnEnemy();
+    gameOverEl.style.display = 'none';
+    document.getElementById("status").innerText = "جاري الهبوط من الطائرة... ✈️";
+  }
+
+  // تأثير إصابة (صوت/وميض)
+  const hitAudio = (() => {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      return (freq=200, dur=0.05) => {
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.type = 'sine';
+        o.frequency.value = freq;
+        o.connect(g);
+        g.connect(ctx.destination);
+        g.gain.value = 0.02;
+        o.start();
+        setTimeout(()=>{ o.stop(); }, dur*1000);
+      };
+    } catch(e) { return ()=>{}; }
+  })();
+
+  // حلقة الرسوم
+  const clock = new THREE.Clock();
+  function animate() {
+    requestAnimationFrame(animate);
+    const dt = clock.getDelta();
+
+    if(isLanding) {
+      player.position.y -= 30 * dt; // سرعة الهبوط تعتمد على dt
+      player.position.z -= 20 * dt;
+      if(player.position.y <= 1.7) {
+        player.position.y = 1.7; isLanding = false;
+        document.getElementById("status").innerText = "أرض المعركة! 🔥";
+        setTimeout(()=> document.getElementById("status").innerText = "", 2500);
+      }
+    } else if(!gameOver) {
+      // حركة اللاعب بالمحور الأمامي/الجانبي وفق دورانه
+      const forward = new THREE.Vector3(0,0,-1).applyQuaternion(new THREE.Quaternion().setFromEuler(new THREE.Euler(0,rotY,0)));
+      const right = new THREE.Vector3(1,0,0).applyQuaternion(new THREE.Quaternion().setFromEuler(new THREE.Euler(0,rotY,0)));
+      player.position.add(forward.multiplyScalar(moveZ * 3.0 * dt * 60)); // مقاييس سريعة لأن moveZ في نطاق [-1,1]
+      player.position.add(right.multiplyScalar(moveX * 3.0 * dt * 60));
+    }
+
+    // تدوير اللاعب (yaw)
+    player.rotation.y = rotY;
+
+    // وضع الكاميرا: منظور الشخص الأول (ارتفاع عين)
+    const eyePos = player.position.clone().add(new THREE.Vector3(0, 1.6, 0));
+    camera.position.copy(eyePos);
+    // تطبيق yaw + pitch للكاميرا
+    camera.quaternion.setFromEuler(new THREE.Euler(pitch, rotY, 0, 'YXZ'));
+
+    // تحديث الرصاص
+    for(let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i];
+      b.position.addScaledVector(b.userData.vel, dt * 60); // تقريب لتوحيد الحركة
+      b.userData.life -= 1;
+      // حدود للخريطة
+      if(Math.abs(b.position.x) > 1200 || Math.abs(b.position.z) > 1200) b.userData.life = 0;
+
+      if(b.userData.owner === "player") {
+        for(let ei = enemies.length - 1; ei >= 0; ei--) {
+          const en = enemies[ei];
+          if(b.position.distanceTo(en.position) < 1.2) {
+            en.userData.hp -= 50;
+            b.userData.life = 0;
+            if(en.userData.hp <= 0) {
+              scene.remove(en); enemies.splice(ei, 1);
+              kills++; document.getElementById("kills").innerText = kills;
+            }
+            break;
+          }
+        }
+      } else if(b.userData.owner === "enemy") {
+        // رصاص العدو يضرب اللاعب
+        if(b.position.distanceTo(player.position) < 1.2) {
+          b.userData.life = 0;
+          hp -= 6;
+          hp = Math.max(0, hp);
+          document.getElementById("hp-fill").style.width = hp + "%";
+          hitAudio(180, 0.04);
+          // ومضة على الشاشة عند الإصابة (بسيط)
+          const prev = document.body.style.background;
+          document.body.style.background = 'radial-gradient(rgba(255,0,0,0.06), rgba(0,0,0,0))';
+          setTimeout(()=> document.body.style.background = prev, 80);
+          if(hp <= 0 && !gameOver) {
+            document.getElementById("status").innerText = "تمت الإطاحة بك!";
+            endGame();
+          }
+        }
+      }
+
+      if(b.userData.life <= 0) {
+        scene.remove(b);
+        bullets.splice(i, 1);
+      }
+    }
+
+    // ذكاء الأعداء: يقتربون قليلاً ثم يطلقون
+    enemies.forEach(en => {
+      const dist = en.position.distanceTo(player.position);
+      if(dist < 120 && !isLanding && !gameOver) {
+        // تحرك بسيط نحو اللاعب عندما يكون قريبًا
+        if(dist > 6) {
+          const toPlayer = player.position.clone().sub(en.position).setY(0).normalize();
+          en.position.addScaledVector(toPlayer, 0.3 * Math.min(1, (50/dist)));
+        }
+        // التطلع نحو اللاعب (على مستوى الرأس)
+        en.lookAt(player.position.x, 1.2, player.position.z);
+        const now = Date.now();
+        if(now - en.userData.lastShot > 1500 + Math.random() * 800) {
+          const dir = new THREE.Vector3().subVectors(player.position.clone().add(new THREE.Vector3(0,1.4,0)), en.position).normalize();
+          shoot(en.position.clone().add(new THREE.Vector3(0,1.5,0)), dir, "enemy");
+          en.userData.lastShot = now;
+        }
+      }
+    });
+
+    // التقاط الأسلحة
+    for (let i = weaponsOnGround.length - 1; i >= 0; i--) {
+      const w = weaponsOnGround[i];
+      if(player.position.distanceTo(w.position) < 2.0) {
+        document.getElementById("weaponName").innerText = w.userData.type;
+        scene.remove(w); weaponsOnGround.splice(i, 1);
+      }
+    }
+
+    renderer.render(scene, camera);
+  }
+
+  // تعديل حجم الريندر عند تغيير حجم النافذة
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth/window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // بدء الحلقة
+  animate();
+  </script>
+</body>
+</html>
